@@ -77,6 +77,7 @@ struct RainRadarScreen: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("radarSource") private var radarSourceRaw: String = RadarSource.dwd.rawValue
     @State private var store = RadarV2Store()
     @State private var mapRegion = rainRadarHomeRegion
     @State private var regionRevision = 0
@@ -120,53 +121,70 @@ struct RainRadarScreen: View {
         return CLLocationCoordinate2D(latitude: location.latitude, longitude: location.longitude)
     }
 
+    private var radarSource: RadarSource {
+        RadarSource(rawValue: radarSourceRaw) ?? .dwd
+    }
+
+    private func selectRadarSource(_ source: RadarSource) {
+        HapticService.impact(.light)
+        radarSourceRaw = source.rawValue
+        registerInteraction()
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            RadarV2MapView(
-                region: mapRegion,
-                regionRevision: regionRevision,
-                request: store.renderRequest,
-                regionRenderSet: regionController.renderSet,
-                suppressesTilePrefetch: regionController.isLoading,
-                enabledLayers: enabledLayers,
-                timelineFrame: store.selectedFrame,
-                isPlaying: store.isPlaying,
-                userCoordinate: userCoordinate,
-                onUserInteraction: { registerInteraction() },
-                onRegionSettled: { center, visibleMapRect in
-                    handleMapRegionSettled(center: center, visibleMapRect: visibleMapRect)
-                }
-            )
-            .ignoresSafeArea()
+            if radarSource == .dwd {
+                RadarV2MapView(
+                    region: mapRegion,
+                    regionRevision: regionRevision,
+                    request: store.renderRequest,
+                    regionRenderSet: regionController.renderSet,
+                    suppressesTilePrefetch: regionController.isLoading,
+                    enabledLayers: enabledLayers,
+                    timelineFrame: store.selectedFrame,
+                    isPlaying: store.isPlaying,
+                    userCoordinate: userCoordinate,
+                    onUserInteraction: { registerInteraction() },
+                    onRegionSettled: { center, visibleMapRect in
+                        handleMapRegionSettled(center: center, visibleMapRect: visibleMapRect)
+                    }
+                )
+                .ignoresSafeArea()
+            } else {
+                WindyRadarView(coordinate: userCoordinate ?? mapRegion.center)
+                    .ignoresSafeArea()
+            }
 
             VStack(spacing: 0) {
                 header
                     .opacity(chromeHidden ? 0 : 1)
                     .allowsHitTesting(!chromeHidden)
                 Spacer()
-                // Legend docks directly above the timeline instead of
-                // floating over the map.
-                VStack(spacing: 8) {
-                    if showsLegend {
-                        RadarLegendView(
-                            attribution: store.timeline?.attribution,
-                            isFallbackSource: store.timeline?.source == .rainViewer,
-                            staleDataAgeLabel: store.staleDataAgeLabel,
-                            rainPalette: regionController.renderSet?.pack.palette.rain,
-                            currentFrame: store.selectedFrame
-                        ) {
-                            withRadarAnimation(.quick) {
-                                showsLegend = false
+                if radarSource == .dwd {
+                    // Legend docks directly above the timeline instead of
+                    // floating over the map.
+                    VStack(spacing: 8) {
+                        if showsLegend {
+                            RadarLegendView(
+                                attribution: store.timeline?.attribution,
+                                isFallbackSource: store.timeline?.source == .rainViewer,
+                                staleDataAgeLabel: store.staleDataAgeLabel,
+                                rainPalette: regionController.renderSet?.pack.palette.rain,
+                                currentFrame: store.selectedFrame
+                            ) {
+                                withRadarAnimation(.quick) {
+                                    showsLegend = false
+                                }
+                                registerInteraction()
                             }
-                            registerInteraction()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        timeline
                     }
-                    timeline
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .opacity(chromeHidden ? 0.72 : 1)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-                .opacity(chromeHidden ? 0.72 : 1)
             }
 
             controls
@@ -212,7 +230,7 @@ struct RainRadarScreen: View {
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .task {
             await store.load()
-            if let ageLabel = store.staleDataAgeLabel {
+            if radarSource == .dwd, let ageLabel = store.staleDataAgeLabel {
                 showNotice("Radardaten \(ageLabel) (DWD-Quelle verzögert)")
             }
         }
@@ -476,38 +494,67 @@ struct RainRadarScreen: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
-            RadarRoundButton(icon: "location.fill", accessibilityLabel: "Zum aktuellen Ort springen") {
-                guard let userCoordinate else {
-                    showNotice("Kein Ort verfügbar")
-                    return
+            sourcePicker
+            if radarSource == .dwd {
+                RadarRoundButton(icon: "location.fill", accessibilityLabel: "Zum aktuellen Ort springen") {
+                    guard let userCoordinate else {
+                        showNotice("Kein Ort verfügbar")
+                        return
+                    }
+                    withRadarAnimation(.map) {
+                        mapRegion = MKCoordinateRegion(
+                            center: userCoordinate,
+                            latitudinalMeters: Self.localSpanMeters,
+                            longitudinalMeters: Self.localSpanMeters
+                        )
+                        regionRevision += 1
+                    }
                 }
-                withRadarAnimation(.map) {
-                    mapRegion = MKCoordinateRegion(
-                        center: userCoordinate,
-                        latitudinalMeters: Self.localSpanMeters,
-                        longitudinalMeters: Self.localSpanMeters
-                    )
-                    regionRevision += 1
+                RadarRoundButton(icon: "drop.fill", selected: true, accessibilityLabel: "Radar aktiv") {
+                    showNotice("Radar aktiv")
                 }
-            }
-            RadarRoundButton(icon: "drop.fill", selected: true, accessibilityLabel: "Radar aktiv") {
-                showNotice("Radar aktiv")
-            }
-            RadarRoundButton(icon: "bolt.fill", selected: enabledLayers.contains(.lightningDensity), accessibilityLabel: "Blitzdichte umschalten") {
-                withRadarAnimation(.quick) {
-                    toggleLayer(.lightningDensity)
+                RadarRoundButton(icon: "bolt.fill", selected: enabledLayers.contains(.lightningDensity), accessibilityLabel: "Blitzdichte umschalten") {
+                    withRadarAnimation(.quick) {
+                        toggleLayer(.lightningDensity)
+                    }
+                    showNotice(enabledLayers.contains(.lightningDensity) ? "DWD-Blitzdichte aktiv" : "DWD-Blitzdichte aus")
                 }
-                showNotice(enabledLayers.contains(.lightningDensity) ? "DWD-Blitzdichte aktiv" : "DWD-Blitzdichte aus")
-            }
-            RadarRoundButton(icon: "info.circle.fill", selected: showsLegend, accessibilityLabel: "Legende umschalten") {
-                withRadarAnimation(.quick) {
-                    showsLegend.toggle()
+                RadarRoundButton(icon: "info.circle.fill", selected: showsLegend, accessibilityLabel: "Legende umschalten") {
+                    withRadarAnimation(.quick) {
+                        showsLegend.toggle()
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         // Rail taps count as interaction — keeps chrome visible during playback.
         .simultaneousGesture(TapGesture().onEnded { registerInteraction() })
+    }
+
+    private var sourcePicker: some View {
+        Menu {
+            ForEach(RadarSource.allCases) { source in
+                Button {
+                    selectRadarSource(source)
+                } label: {
+                    if radarSource == source {
+                        Label(source.label, systemImage: "checkmark")
+                    } else {
+                        Text(source.label)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.triangle.swap")
+                .font(.system(.subheadline, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.88))
+                .frame(width: DesignTokens.Control.circle, height: DesignTokens.Control.circle)
+                .background(AppColors.Surface.instrumentControl)
+                .background(.ultraThinMaterial.opacity(0.7))
+                .clipShape(Circle())
+                .overlay(Circle().stroke(AppColors.Stroke.control, lineWidth: 1))
+        }
+        .accessibilityLabel("Radarquelle: \(radarSource.label)")
     }
 
     @ViewBuilder
